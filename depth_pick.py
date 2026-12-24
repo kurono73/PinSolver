@@ -15,6 +15,13 @@ _generation = 0
 _rendering = False
 
 
+def depth_array(buffer, width, height):
+    # Blender 4.2 exposes multi-dimensional GPU buffers with column-major strides.
+    # Flatten the raw buffer before NumPy conversion to preserve framebuffer order.
+    buffer.dimensions = (width*height,)
+    return np.array(buffer,dtype=np.float32).reshape(height,width)
+
+
 @bpy.app.handlers.persistent
 def invalidate(scene=None, depsgraph=None):
     global _generation
@@ -74,7 +81,7 @@ def render_depth(context, view, projection, size, targets=None):
             _offscreen.draw_view3d(context.scene, context.view_layer, space, region,
                 Matrix(view), Matrix(projection), draw_background=False)
         with _offscreen.bind():
-            result = np.array(gpu.state.active_framebuffer_get().read_depth(0, 0, *size), dtype=np.float32)
+            result = depth_array(gpu.state.active_framebuffer_get().read_depth(0, 0, *size),*size)
         result = result.reshape(size[1], size[0])
     finally:
         for obj in hidden:
@@ -310,7 +317,7 @@ class Request:
             x1, y1 = min(width, int(np.ceil(x+radius))), min(height, int(np.ceil(y+radius)))
             if x1 > x0 and y1 > y0:
                 data = gpu.state.active_framebuffer_get().read_depth(vx+x0, vy+y0, x1-x0, y1-y0)
-                self.point = resolve_depth(np.asarray(data), (x0, y0, x1-x0, y1-y0),
+                self.point = resolve_depth(depth_array(data,x1-x0,y1-y0), (x0, y0, x1-x0, y1-y0),
                     (width, height), np.asarray(rv3d.perspective_matrix.inverted()),
                     np.asarray(rv3d.view_matrix), (x, y), radius, self.snap, self.surface)
         except Exception as exc:

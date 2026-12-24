@@ -21,6 +21,10 @@ from . import pointcloud
 from . import depth_pick
 from . import mesh_snap
 from . import track_selection
+from . import reconstruction
+from . import magnifier
+from .precision_drag import PrecisionDrag
+from .camera_projection import projection_factors, principal_from_camera, shift_from_principal
 from .zoom_refine import refine_zoom_intrinsics
 from . import reprojection
 from .window_refine import refine_camera_path
@@ -52,13 +56,14 @@ class PinSolverConfig:
 
 class UIStrings:
     OVERLAY_EDIT_TITLE = "PinSolver - Pin Editor Mode"
-    OVERLAY_EDIT_SUB_LAYOUT = "Drag 2D(●)/3D(■) [Shift: Force 2D, Ctrl: Force 3D, Alt: Snap] | A: Add | X: Del | ESC: Exit"
+    OVERLAY_EDIT_SUB_LAYOUT = "Drag 2D(●)/3D(■) [Shift+Click: 2D, Ctrl: 3D, Alt: Snap] | A: Add | X: Del | ESC: Exit"
     OVERLAY_EDIT_SUB_MM = "Drag 3D(■) [Ctrl: Force 3D, Alt: Snap] | A: Add | X: Del | ESC: Exit"
     OVERLAY_TWEAK_ADD = "PinSolver - Add Pins (A)"
     OVERLAY_TWEAK_PAN = "PinSolver - Tweak (1 Pin: Pan)"
     OVERLAY_TWEAK_ORBIT = "PinSolver - Tweak (2 Pins: Orbit)"
     OVERLAY_TWEAK_FULL = "PinSolver - Tweak ({count} Pins: Full Solve)"
     OVERLAY_TWEAK_SUB = "Drag 3D Pin(■) to Move [{target}] | A: Add | X: Del | ESC: Exit"
+    OVERLAY_FINE_DRAG = "Shift+Drag: Precision Move"
 
 # ==========================================
 # 0. Utilities & Pure OpenCV Native Math
@@ -109,6 +114,47 @@ def get_3d_region_context(context: bpy.types.Context, event=None, cross_window: 
         
     return region, rv3d, 0.0, 0.0
 
+def get_pin_drag_context(context, event, operator, cross_window=False):
+    region, rv3d, x, y = get_3d_region_context(context, event, cross_window=cross_window)
+    drag = getattr(operator, '_precision_drag', None)
+    if operator.dragging_idx >= 0 and drag is not None:
+        if drag.precision or event.shift:
+            # Precision motion stays in its source view, including after Shift is
+            # released; unmodified drags retain the existing cross-view behavior.
+            origin = getattr(operator, '_drag_region', None)
+            try:
+                area = next((a for a in context.window.screen.areas if a.type == 'VIEW_3D' and
+                             any(r == origin for r in a.regions)), None)
+            except ReferenceError:
+                area = None
+            if area is None:
+                operator.dragging_idx = -1
+                magnifier.clear()
+                return None, None, 0., 0.
+            region, rv3d = origin, area.spaces.active.region_3d
+            operator._drag_area = area
+            return region, rv3d, event.mouse_x-region.x, event.mouse_y-region.y
+        if region is not None:
+            operator._drag_region = region
+            operator._drag_area = next((a for a in context.window.screen.areas if a.type == 'VIEW_3D' and
+                                       any(r == region for r in a.regions)), None)
+    return region, rv3d, x, y
+
+
+def pin_drag_anchor(context, cam_data, pin, pin_type, region, rv3d, bounds=None):
+    if pin_type == '3D':
+        return location_3d_to_region_2d(region, rv3d, Vector(pin.pos_3d))
+    p2d = get_current_pin_pos_2d(context, cam_data, pin)
+    if p2d is None:
+        return None
+    if bounds is None:
+        bounds = get_camera_frame_bounds(context, region, rv3d)
+    if cam_data.use_distortion_overlay and bounds:
+        intrinsics, distortion, width, height = get_cv_camera_params(context, cam_data)
+        return _get_undistorted_2d_coords_cached(p2d, bounds, intrinsics, distortion, width, height)
+    return get_pin_pixel_coords(context, p2d, bounds=bounds, region=region, rv3d=rv3d)
+
+
 def _get_active_camera_view(context: bpy.types.Context) -> Tuple[Any, Any]:
     region, rv3d, _, _ = get_3d_region_context(context, cross_window=False)
     if region and rv3d and rv3d.view_perspective == 'CAMERA':
@@ -129,6 +175,7 @@ def is_live_layout_tweak(cam_data: Any) -> bool:
 def get_camera_frame_bounds(context: bpy.types.Context, region=None, rv3d=None) -> Optional[Tuple[float, float, float, float]]:
     scene = context.scene
     camera = scene.camera
+    reconstruction.sync_camera_format(scene)
     if not region or not rv3d: 
         region, rv3d, _, _ = get_3d_region_context(context, cross_window=False)
     if not region or not rv3d or not camera or rv3d.view_perspective != 'CAMERA': 
@@ -161,6 +208,7 @@ def to_cv_pixel(u: float, v: float, res_x: float, res_y: float) -> Tuple[float, 
     return u * res_x, (1.0 - v) * res_y
 
 def get_cv_camera_params(context: bpy.types.Context, cam_data: Any) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    reconstruction.sync_camera_format(context.scene)
     clip = cam_data.target_clip
     render = context.scene.render
     pct = render.resolution_percentage / 100.0
@@ -176,15 +224,15 @@ def get_cv_camera_params(context: bpy.types.Context, cam_data: Any) -> Tuple[np.
         optcent = clipcam.principal if bpy.app.version < (3, 5, 0) else clipcam.principal_point_pixels
         optcent = list(optcent)
         if cam_data.ui_mode == 'MATCHMOVE' and camera_obj:
-            max_size = max(clip.size)
+            cx, cy = principal_from_camera(camera_obj.data, *clip.size, clipcam.pixel_aspect)
             if keyed_fcurves_for_path(camera_obj.data, "shift_x"):
-                optcent[0] = clip.size[0] / 2.0 - camera_obj.data.shift_x * max_size
+                optcent[0] = cx
             if keyed_fcurves_for_path(camera_obj.data, "shift_y"):
-                optcent[1] = clip.size[1] / 2.0 - camera_obj.data.shift_y * max_size
+                optcent[1] = clip.size[1] - cy
             
         camintr = np.array([
             [focal, 0, optcent[0]],
-            [0, focal, clip.size[1] - optcent[1]],
+            [0, focal * clipcam.pixel_aspect, clip.size[1] - optcent[1]],
             [0, 0, 1]
         ], dtype=np.float64)
         
@@ -194,21 +242,11 @@ def get_cv_camera_params(context: bpy.types.Context, cam_data: Any) -> Tuple[np.
         distcoef = np.array([k1, k2, 0, 0, k3], dtype=np.float64)
         return camintr, distcoef, float(clip.size[0]), float(clip.size[1])
     else:
-        max_res = max(res_x, res_y)
         cam_ref = context.scene.camera.data
-        
-        if cam_ref.sensor_fit == 'VERTICAL' or (cam_ref.sensor_fit == 'AUTO' and res_x < res_y):
-            sw = cam_ref.sensor_height * (res_x / res_y)
-            sh = cam_ref.sensor_height
-        else:
-            sw = cam_ref.sensor_width
-            sh = cam_ref.sensor_width * (res_y / res_x)
-            
-        fx = (cam_ref.lens / max(1e-4, sw)) * res_x
-        fy = (cam_ref.lens / max(1e-4, sh)) * res_y
-        
-        cx = res_x / 2.0 - (cam_ref.shift_x * max_res)
-        cy = res_y / 2.0 + (cam_ref.shift_y * max_res)
+        aspect = render.pixel_aspect_x / render.pixel_aspect_y
+        fx_scale, fy_scale, _, _ = projection_factors(cam_ref, res_x, res_y, aspect)
+        fx, fy = cam_ref.lens * fx_scale, cam_ref.lens * fy_scale
+        cx, cy = principal_from_camera(cam_ref, res_x, res_y, aspect)
         
         camintr = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float64)
         return camintr, np.zeros(5, dtype=np.float64), res_x, res_y
@@ -223,14 +261,18 @@ def sync_scene_camera_from_clip(context: bpy.types.Context, cam_data: Any) -> bo
     cam_ref = camera_obj.data
     res_x = max(1.0, float(clip.size[0]))
     res_y = max(1.0, float(clip.size[1]))
-    max_res = max(res_x, res_y)
     optcent = trk_cam.principal if bpy.app.version < (3, 5, 0) else trk_cam.principal_point_pixels
     
     try:
-        cam_ref.sensor_width = trk_cam.sensor_width
+        _, _, view_factor, _ = projection_factors(cam_ref, res_x, res_y, trk_cam.pixel_aspect)
+        sensor = trk_cam.sensor_width * view_factor / res_x
+        if cam_ref.sensor_fit == 'VERTICAL':
+            cam_ref.sensor_height = sensor
+        else:
+            cam_ref.sensor_width = sensor
         cam_ref.lens = trk_cam.focal_length
-        cam_ref.shift_x = (res_x / 2.0 - float(optcent[0])) / max_res
-        cam_ref.shift_y = (res_y / 2.0 - float(optcent[1])) / max_res
+        cam_ref.shift_x, cam_ref.shift_y = shift_from_principal(
+            cam_ref, float(optcent[0]), res_y - float(optcent[1]), res_x, res_y, trk_cam.pixel_aspect)
         return True
     except Exception:
         return False
@@ -244,14 +286,16 @@ def sync_clip_camera_from_scene(context: bpy.types.Context, cam_data: Any) -> bo
     trk_cam = clip.tracking.camera
     cam_ref = camera_obj.data
     try:
-        trk_cam.sensor_width = cam_ref.sensor_width
-        trk_cam.focal_length = cam_ref.lens
-        
         res_x = max(1.0, float(clip.size[0]))
         res_y = max(1.0, float(clip.size[1]))
-        max_res = max(res_x, res_y)
-        px = res_x / 2.0 - (cam_ref.shift_x * max_res)
-        py = res_y / 2.0 - (cam_ref.shift_y * max_res)
+        aspect = context.scene.render.pixel_aspect_x / context.scene.render.pixel_aspect_y
+        focal_factor, _, _, _ = projection_factors(cam_ref, res_x, res_y, aspect)
+        # Movie Clip focal millimeters assume a horizontal sensor fit.
+        trk_cam.sensor_width = res_x / focal_factor
+        trk_cam.pixel_aspect = aspect
+        trk_cam.focal_length = cam_ref.lens
+        px, cy = principal_from_camera(cam_ref, res_x, res_y, aspect)
+        py = res_y - cy
         if bpy.app.version < (3, 5, 0): 
             trk_cam.principal = [px, py]
         else: 
@@ -345,14 +389,15 @@ def get_pins(cam_data: Any, target_data: Any) -> Tuple[Any, int]:
     if not cam_data or not target_data: return [], 0
     if cam_data.ui_mode == 'LAYOUT':
         return target_data.layout_pins, target_data.layout_pin_idx
-    else:
+    elif cam_data.ui_mode == 'MATCHMOVE':
         return target_data.mm_pins, target_data.mm_pin_idx
+    return [], 0
 
 def set_pin_idx(cam_data: Any, target_data: Any, val: int):
     if not cam_data or not target_data: return
     if cam_data.ui_mode == 'LAYOUT':
         target_data.layout_pin_idx = val
-    else:
+    elif cam_data.ui_mode == 'MATCHMOVE':
         target_data.mm_pin_idx = val
 
 def get_current_pin_pos_2d(context: bpy.types.Context, cam_data: Any, pin: Any) -> Optional[Vector]:
@@ -624,6 +669,10 @@ def raycast_pin_from_current_camera(context: bpy.types.Context, cam_data: Any, p
     depsgraph = context.evaluated_depsgraph_get()
     cam_pose = get_camera_unscaled_matrix(camera_obj, depsgraph)
     camintr, distcoef, res_x, res_y = get_cv_camera_params(context, cam_data)
+    return raycast_calibrated_camera(context,camera_obj,cam_pose,camintr,distcoef,res_x,res_y,p2d,
+                                     require_surface=cam_data.ui_mode == 'MATCHMOVE')
+
+def raycast_calibrated_camera(context, camera_obj, cam_pose, camintr, distcoef, res_x, res_y, p2d, require_surface=False):
     px, py = to_cv_pixel(p2d.x, p2d.y, res_x, res_y)
     
     if HAS_OPENCV and np.linalg.norm(distcoef) > 1e-8:
@@ -667,7 +716,7 @@ def raycast_pin_from_current_camera(context: bpy.types.Context, cam_data: Any, p
                 projected, _ = cv2.projectPoints(camera_points, np.zeros(3), np.zeros(3), camintr, distcoef)
                 return np.linalg.norm(projected.reshape(-1,2)-np.array([px,py]), axis=1) <= image_radius
         point = depth_pick.pick_image(context, cam_pose.inverted(), projection, size, mouse, radius,
-            surface=True, pixel_filter=pixel_filter, require_surface=cam_data.ui_mode == 'MATCHMOVE')
+            surface=True, pixel_filter=pixel_filter, require_surface=require_surface)
     return safe_ray_cast(context, cam_pose.translation, direction, include_points=False, depth_point=point)
 
 def get_track_objects(self, context):
@@ -687,7 +736,72 @@ def set_pin_3d_provenance(pin: Any, auto_raycasted: bool, frame: int = -1, direc
 # ==========================================
 # 1. Data Structures & Settings
 # ==========================================
+WORKFLOW_MODES = [
+    ('LAYOUT', "Layout", "Single frame static alignment"),
+    ('MATCHMOVE', "Matchmove", "Animate target based on tracker data"),
+    ('RECONSTRUCTION', "Reconstruct", "Recover cameras and 3D Pins from calibrated image Views"),
+]
+_active_tweak = None
+
+
+@bpy.app.handlers.persistent
+def sync_workflow_modes(scene=None, depsgraph=None):
+    scenes = (scene,) if isinstance(scene, bpy.types.Scene) else getattr(bpy.data, 'scenes', ())
+    for item in scenes:
+        camera = item.camera
+        if camera and camera.type == 'CAMERA':
+            mode = camera.pinsolver_data.ui_mode
+            if item.pinsolver_settings.empty_camera_mode != mode:
+                item.pinsolver_settings.empty_camera_mode = mode
+
+
+@bpy.app.handlers.persistent
+def stop_tweak(*args):
+    global _active_tweak
+    if _active_tweak is not None:
+        try:
+            _active_tweak._clean(bpy.context)
+        except ReferenceError:
+            _active_tweak = None
+            magnifier.clear('TWEAK')
+
+
+@bpy.app.handlers.persistent
+def reconcile_tweak_state(*args):
+    camera = None
+    if _active_tweak is not None:
+        try:
+            mode = _active_tweak
+            if (not mode._source_view_valid() or mode._window.scene != mode._scene or
+                    mode._scene.camera != mode._camera):
+                stop_tweak()
+            else:
+                camera = mode._camera
+                mode.dragging_idx = -1
+        except ReferenceError:
+            stop_tweak()
+    for obj in getattr(bpy.data, 'objects', ()):
+        expected = obj == camera
+        if not expected and not obj.is_property_set('pinsolver_data'):
+            continue
+        if obj.pinsolver_data.is_tweak_mode != expected:
+            obj.pinsolver_data.is_tweak_mode = expected
+
+
+def update_workflow_mode(self, context):
+    if context is not None and context.scene and context.scene.camera == self.id_data:
+        context.scene.pinsolver_settings.empty_camera_mode = self.ui_mode
+
+
 class PinSolverSettings(PropertyGroup):
+    empty_camera_mode: EnumProperty(name="Workflow Mode", items=WORKFLOW_MODES, default='LAYOUT',
+        description="Workflow shown when no scene camera is assigned")
+    use_pin_magnifier: BoolProperty(name="Pin Magnifier", default=True, update=magnifier.settings_changed,
+        description="Magnify while pressing or dragging a Pin; eyedroppers show magnification throughout picking")
+    pin_magnifier_zoom: FloatProperty(name="Magnifier Zoom", default=3.0, min=1.5, max=8.0,
+        update=magnifier.settings_changed, description="Magnification of the viewport image")
+    pin_magnifier_size: IntProperty(name="Magnifier Size", default=180, min=96, max=384,
+        update=magnifier.settings_changed, description="Diameter of the Pin magnifier in viewport pixels")
     sync_track_selection: BoolProperty(name="Sync Track Selection", default=True,
         description="Synchronize active Matchmove pins and Clip tracks while Show Pins is enabled; list clicks select one Clip track, Clip multi-selection is preserved when reading from Clip")
     force_vertex_snap: BoolProperty(name="Always Snap to Vertex", default=False,
@@ -962,16 +1076,15 @@ class PinSolverData(PropertyGroup):
     
     ui_mode: EnumProperty(
         name="Workflow Mode",
-        items=[('LAYOUT', "Layout", "Single frame static alignment"), 
-               ('MATCHMOVE', "Matchmove", "Animate target based on tracker data")],
-        default='LAYOUT'
+        items=WORKFLOW_MODES,
+        default='LAYOUT', update=update_workflow_mode
     )
     
     layout_pins: CollectionProperty(type=PinSolverPin)
-    layout_pin_idx: IntProperty(default=0, description="Active Layout Pin - Select a pin to view or edit its coordinates")
+    layout_pin_idx: IntProperty(name="Layout Pin", default=0, description="Select the active Layout Pin to view or edit its coordinates")
     mm_pins: CollectionProperty(type=PinSolverPin)
-    mm_pin_idx: IntProperty(default=0, update=track_selection.update_pin_index,
-        description="Active Matchmove Track - Select a tracked pin to view or edit its coordinates")
+    mm_pin_idx: IntProperty(name="Matchmove Track", default=0, update=track_selection.update_pin_index,
+        description="Select the active Matchmove track and synchronize its selection with the Movie Clip Editor")
     
     reference_frame: IntProperty(name="Reference Frame", default=1, description="The frame where 3D Pins are perfectly aligned to the scene")
     use_reference_frame_lock: BoolProperty(name="Lock Reference Frame", default=True,
@@ -1062,7 +1175,8 @@ class PinSolverData(PropertyGroup):
         description="Select which object will be transformed by the solver"
     )
     target_objects: CollectionProperty(type=PinSolverTargetItem)
-    active_target_index: IntProperty(default=0)
+    active_target_index: IntProperty(name="Target Object", default=0,
+        description="Select the active target object whose Layout Pins and alignment settings are shown")
     
     show_pin_details: BoolProperty(name="Manual Coordinates", default=False, description="Expand to manually edit 2D and 3D coordinates") 
     show_sequence_options: BoolProperty(name="Options", default=True, description="Expand sequence solver options")
@@ -1113,7 +1227,8 @@ class PinSolverICPSettings(PropertyGroup):
     source_object: PointerProperty(type=bpy.types.Object, name="Source", description="Mesh object to align", update=update_icp_selected_object)
     target_object: PointerProperty(type=bpy.types.Object, name="Target", description="Mesh object to align the source to", update=update_icp_selected_object)
     alignment_pins: CollectionProperty(type=PinSolverICPPin)
-    alignment_pin_idx: IntProperty(default=0, description="Active ICP Alignment Pin")
+    alignment_pin_idx: IntProperty(name="Alignment Pin", default=0,
+        description="Select the active Source/Target Pin pair for Pin Align")
     alignment_pick_role: EnumProperty(
         items=[('NONE', "None", ""), ('SOURCE', "Source", ""), ('TARGET', "Target", "")],
         default='NONE',
@@ -1431,21 +1546,21 @@ def _calibrate_lens(cam_data: Any, valid_p2ds: List[Vector], valid_pins: List[An
                     py = res_y - cy_cv
                     if bpy.app.version < (3, 5, 0): trk_cam.principal = [px, py]
                     else: trk_cam.principal_point_pixels = [px, py]
-                    cam_data_ref.shift_x = (res_x / 2.0 - cx_cv) / max(res_x, res_y)
-                    cam_data_ref.shift_y = (cy_cv - res_y / 2.0) / max(res_x, res_y)
+                    cam_data_ref.shift_x, cam_data_ref.shift_y = shift_from_principal(
+                        cam_data_ref, cx_cv, cy_cv, res_x, res_y, trk_cam.pixel_aspect)
                 if cam_data.calib_k1 and zoom_base_intrinsics is None: trk_cam.k1 = float(distcoef_new[0])
                 if cam_data.calib_k2 and zoom_base_intrinsics is None: trk_cam.k2 = float(distcoef_new[1])
                 if cam_data.calib_k3 and zoom_base_intrinsics is None: trk_cam.k3 = float(distcoef_new[4])
             else:
-                max_res = max(res_x, res_y)
-                sw = cam_data_ref.sensor_height * (res_x / res_y) if cam_data_ref.sensor_fit == 'VERTICAL' else cam_data_ref.sensor_width
+                aspect = float(camintr[1, 1] / camintr[0, 0])
+                focal_factor, _, _, _ = projection_factors(cam_data_ref, res_x, res_y, aspect)
                 if cam_data.calib_focal_length:
-                    cam_data_ref.lens = float(camintr_new[0, 0]) * max(1e-4, sw) / res_x
+                    cam_data_ref.lens = float(camintr_new[0, 0]) / focal_factor
                 if cam_data.calib_optical_center:
                     cx = float(camintr_new[0, 2])
                     cy = float(camintr_new[1, 2])
-                    cam_data_ref.shift_x = (res_x / 2.0 - cx) / max_res
-                    cam_data_ref.shift_y = (cy - res_y / 2.0) / max_res
+                    cam_data_ref.shift_x, cam_data_ref.shift_y = shift_from_principal(
+                        cam_data_ref, cx, cy, res_x, res_y, aspect)
                 
         return camintr_new, distcoef_new, rvec_calib, tvec_calib, True, ""
         
@@ -2812,7 +2927,7 @@ def select_sequence_pose_candidate_path(
 
 def solve_camera_pose(context: bpy.types.Context, cam_data: Any, target_data: Any, camera_obj: bpy.types.Object, target_mode: str = 'initial', skip_calib: bool = False, initial_pose_matrix: Optional[Matrix] = None, allow_global_fallback: bool = True, pin_name_filter: Optional[Set[str]] = None) -> Tuple[bool, Optional[Matrix]]:
     try:
-        if not camera_obj or not camera_obj.data: return False, None
+        if not camera_obj or not camera_obj.data or cam_data.ui_mode == 'RECONSTRUCTION': return False, None
             
         pins, active_idx = get_pins(cam_data, target_data)
         valid_pins = []
@@ -2981,7 +3096,9 @@ def apply_solve_result(context: bpy.types.Context, cam_data: Any, target_data: A
 # ==========================================
 class PinSolverBaseOperator(Operator):
     @classmethod
-    def poll(cls, context): return context.scene.camera and context.scene.camera.type == 'CAMERA'
+    def poll(cls, context):
+        return (context.scene.camera and context.scene.camera.type == 'CAMERA' and
+                context.scene.camera.pinsolver_data.ui_mode != 'RECONSTRUCTION')
 
 _pick_radius_handle = None
 _pick_radius_state = None
@@ -2991,6 +3108,7 @@ _pick_radius_state = None
 def clear_pick_radius_overlay(*args):
     global _pick_radius_handle, _pick_radius_state
     depth_pick.cancel_all()
+    magnifier.clear()
     if _pick_radius_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_pick_radius_handle, 'WINDOW')
     _pick_radius_handle = None
@@ -3072,6 +3190,10 @@ class PINSOLVER_OT_toggle_show_pins(PinSolverBaseOperator):
     bl_label = "Toggle Show Pins"
     bl_description = "Toggle visibility of all pins and overlays in the 3D viewport"
     bl_options = {'REGISTER', 'UNDO'}
+    @classmethod
+    def poll(cls, context):
+        return bool(context.scene.camera and context.scene.camera.type == 'CAMERA')
+
     def execute(self, context):
         cam_data = context.scene.camera.pinsolver_data
         cam_data.show_overlays = not cam_data.show_overlays
@@ -3268,28 +3390,12 @@ class PINSOLVER_OT_sync_clip(PinSolverBaseOperator):
         if not cam_data.target_clip: return {'CANCELLED'}
         clip = cam_data.target_clip
         trk_cam = clip.tracking.camera
-        cam_ref = context.scene.camera.data
         
         if trk_cam.k1 != 0.0 or trk_cam.k2 != 0.0 or trk_cam.k3 != 0.0:
             trk_cam.distortion_model = 'POLYNOMIAL'
             
-        trk_cam.sensor_width = cam_ref.sensor_width
-        trk_cam.focal_length = cam_ref.lens
-        
-        try:
-            res_x = float(clip.size[0])
-            res_y = float(clip.size[1])
-            max_res = max(res_x, res_y)
-            
-            px = res_x / 2.0 - (cam_ref.shift_x * max_res)
-            py = res_y / 2.0 - (cam_ref.shift_y * max_res)
-            
-            if bpy.app.version < (3, 5, 0): 
-                trk_cam.principal = [px, py]
-            else: 
-                trk_cam.principal_point_pixels = [px, py]
-        except Exception as e:
-            self.report({'WARNING'}, f"Could not sync optical center: {e}")
+        if not sync_clip_camera_from_scene(context, cam_data):
+            self.report({'WARNING'}, "Could not sync camera parameters to Clip")
             
         return {'FINISHED'}
 
@@ -3301,6 +3407,7 @@ class PINSOLVER_OT_pick_2d(PinSolverBaseOperator, PinSolverPickMixin):
     target_index: IntProperty(default=-1)
     
     def modal(self, context, event):
+        magnifier.update(context, event, 'PICK_2D')
         cam_data, target_data, _ = get_active_target_data(context)
         if not target_data or target_data.picking_state != 'PICK_2D' or target_data.picking_index != self.target_index:
             self._clean(context)
@@ -3363,6 +3470,7 @@ class PINSOLVER_OT_pick_3d(PinSolverBaseOperator, PinSolverPickMixin):
     target_index: IntProperty(default=-1)
     
     def modal(self, context, event):
+        magnifier.update(context, event, 'PICK_3D')
         cam_data, target_data, _ = get_active_target_data(context)
         if update_pick_radius_overlay(context, event):
             return {'RUNNING_MODAL'}
@@ -3550,14 +3658,17 @@ class PINSOLVER_OT_edit_pins(PinSolverBaseOperator):
 
     def modal(self, context, event):
         cam_data, target_data, _ = get_active_target_data(context)
-        if not cam_data or not target_data or not cam_data.is_edit_mode: return {'FINISHED'}
+        if not cam_data or not target_data or not cam_data.is_edit_mode:
+            magnifier.clear('EDIT')
+            return {'FINISHED'}
+        magnifier.update(context, event, 'EDIT', dragging=self.dragging_idx >= 0)
 
         if event.type == 'Z' and event.ctrl and event.value == 'PRESS':
             self.dragging_idx = -1
             self.dragging_type = 'NONE'
             return {'PASS_THROUGH'}
 
-        region, rv3d, rx, ry = get_3d_region_context(context, event, cross_window=True)
+        region, rv3d, rx, ry = get_pin_drag_context(context, event, self, cross_window=True)
         if not region: return {'PASS_THROUGH'}
         mouse_vec = Vector((rx, ry))
         pins, active_idx = get_pins(cam_data, target_data)
@@ -3606,7 +3717,7 @@ class PINSOLVER_OT_edit_pins(PinSolverBaseOperator):
         if event.type in {'LEFTMOUSE', 'MOUSE_LMB_2X'}:
             if event.value == 'PRESS':
                 prefer = 'NONE'
-                if event.shift: prefer = '2D'
+                if event.shift and cam_data.ui_mode == 'LAYOUT': prefer = '2D'
                 elif event.ctrl: prefer = '3D'
 
                 closest_idx, closest_type = get_closest_pin_item(context, cam_data, target_data, mouse_vec, region, rv3d, prefer)
@@ -3616,6 +3727,9 @@ class PINSOLVER_OT_edit_pins(PinSolverBaseOperator):
                         
                     self.dragging_idx = closest_idx
                     self.dragging_type = closest_type
+                    self._precision_drag = PrecisionDrag((event.mouse_x, event.mouse_y))
+                    self._drag_region = region
+                    magnifier.update(context, event, 'EDIT', dragging=True)
                     set_pin_idx(cam_data, target_data, closest_idx)
                     redraw_all_3d_views(context)
                     return {'RUNNING_MODAL'}
@@ -3631,6 +3745,12 @@ class PINSOLVER_OT_edit_pins(PinSolverBaseOperator):
         elif event.type == 'MOUSEMOVE' and self.dragging_idx != -1:
             if self.dragging_idx < len(pins):
                 pin = pins[self.dragging_idx]
+                if event.shift and not self._precision_drag.precision:
+                    anchor = pin_drag_anchor(context, cam_data, pin, self.dragging_type, region, rv3d)
+                    if anchor is not None:
+                        self._precision_drag.begin_precision((region.x+anchor[0], region.y+anchor[1]))
+                px, py = self._precision_drag.update((event.mouse_x, event.mouse_y), event.shift)
+                rx, ry = px-region.x, py-region.y
                 if self.dragging_type == '2D' and cam_data.ui_mode == 'LAYOUT':
                     if cam_data.use_distortion_overlay:
                         u_dist, v_dist = mouse_to_distorted_uv(context, rx, ry, region, rv3d)
@@ -3653,9 +3773,12 @@ class PINSOLVER_OT_edit_pins(PinSolverBaseOperator):
                 
                 update_reproj_errors(context, cam_data, target_data, force_update=True)
                 redraw_all_3d_views(context)
-            return {'RUNNING_MODAL'}
+                magnifier.update(context, event, 'EDIT', getattr(self, '_drag_area', None), dragging=True,
+                                 mouse=(region.x+rx, region.y+ry))
+            return {'PASS_THROUGH'}
             
         elif event.type in {'RIGHTMOUSE', 'ESC'}:
+            magnifier.clear('EDIT')
             cam_data.is_edit_mode = False; redraw_all_3d_views(context); return {'FINISHED'}
             
         return {'PASS_THROUGH'}
@@ -3666,6 +3789,7 @@ class PINSOLVER_OT_edit_pins(PinSolverBaseOperator):
         
         if cam_data.is_edit_mode:
             cam_data.is_edit_mode = False
+            magnifier.clear('EDIT')
             redraw_all_3d_views(context)
             return {'FINISHED'}
             
@@ -3685,6 +3809,12 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
     bl_description = "Interactively tweak alignment by dragging 3D pins, recalculating pose in real-time"
     bl_options = {'REGISTER', 'UNDO'}
     dragging_idx: IntProperty(default=-1)
+
+    def _source_view_valid(self):
+        try:
+            return self._area.type == 'VIEW_3D' and self._area in self._window.screen.areas[:]
+        except ReferenceError:
+            return False
 
     def _auto_key_tweak_result(self, context, cam_data, target_obj, create_transform_keys=False):
         auto_key_solve_result(context, cam_data, context.scene.camera, target_obj,
@@ -3751,9 +3881,18 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
         return applied
 
     def modal(self, context, event):
+        if _active_tweak is not self:
+            # A late event must not append an undo step over restored history.
+            return {'CANCELLED'}
+        if (not self._source_view_valid() or context.scene != self._scene or
+                context.scene.camera != self._camera):
+            self._clean(context)
+            return {'CANCELLED'}
         cam_data, target_data, target_obj = get_active_target_data(context)
         if not cam_data or not target_data or not cam_data.is_tweak_mode: 
-            return {'FINISHED'}
+            self._clean(context)
+            return {'CANCELLED'}
+        magnifier.update(context, event, 'TWEAK', context.area, dragging=self.dragging_idx >= 0)
 
         if event.type == 'Z' and event.ctrl and event.value == 'PRESS':
             self.dragging_idx = -1
@@ -3773,7 +3912,14 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
                     redraw_all_3d_views(context)
             return {'PASS_THROUGH'}
 
-        region, rv3d, rx, ry = get_3d_region_context(context, event, cross_window=False)
+        if event.type in {'RIGHTMOUSE', 'ESC'}:
+            self._auto_key_tweak_result(context, cam_data, target_obj)
+            cam_data.is_tweak_mode = False
+            schedule_error_update()
+            self._clean(context)
+            return {'FINISHED'}
+
+        region, rv3d, rx, ry = get_pin_drag_context(context, event, self, cross_window=False)
         if not region: return {'PASS_THROUGH'}
         mouse_vec = Vector((rx, ry))
         pins, active_idx = get_pins(cam_data, target_data)
@@ -3834,6 +3980,9 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
                 closest_idx = get_closest_pin_index(context, cam_data, target_data, mouse_vec, mode_filter='TWEAK', is_tweak=True, region=region, rv3d=rv3d)
                 if closest_idx != -1:
                     self.dragging_idx = closest_idx
+                    self._precision_drag = PrecisionDrag((event.mouse_x, event.mouse_y))
+                    self._drag_region = region
+                    magnifier.update(context, event, 'TWEAK', context.area, dragging=True)
                     mouse_uv = self._mouse_layout_uv(context, cam_data, rx, ry, region, rv3d)
                     if mouse_uv is not None:
                         self.drag_uv_offset = Vector(pins[closest_idx].pos_2d) - mouse_uv
@@ -3855,24 +4004,28 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
         elif event.type == 'MOUSEMOVE' and self.dragging_idx != -1:
             if self.dragging_idx < len(pins):
                 pin = pins[self.dragging_idx]
+                px, py = self._precision_drag.update((event.mouse_x, event.mouse_y), event.shift)
+                rx, ry = px-region.x, py-region.y
                 if cam_data.ui_mode == 'LAYOUT':
                     mouse_uv = self._mouse_layout_uv(context, cam_data, rx, ry, region, rv3d)
                     if mouse_uv is not None:
                         uv = mouse_uv + getattr(self, "drag_uv_offset", Vector((0.0, 0.0)))
                         pin.pos_2d = (uv.x, uv.y)
+                # The image frame is stable, but rv3d catches up with the solved
+                # camera on redraw. Use its current bounds with the new optics.
+                focus_bounds = get_camera_frame_bounds(context, region, rv3d)
                 self._trigger_solve(context, cam_data, target_data, target_obj, is_dragging=True)
-            return {'RUNNING_MODAL'}
-            
-        elif event.type in {'RIGHTMOUSE', 'ESC'}:
-            self._auto_key_tweak_result(context, cam_data, target_obj)
-            cam_data.is_tweak_mode = False
-            schedule_error_update()
-            self._clean(context)
-            return {'FINISHED'}
+                focus = pin_drag_anchor(context, cam_data, pin, '2D', region, rv3d, bounds=focus_bounds)
+                if focus is None:
+                    focus = (rx, ry)
+                magnifier.update(context, event, 'TWEAK', getattr(self, '_drag_area', context.area), dragging=True,
+                                 mouse=(region.x+focus[0], region.y+focus[1]))
+            return {'PASS_THROUGH'}
             
         return {'PASS_THROUGH'}
 
     def invoke(self, context, event):
+        global _active_tweak
         cam_data, target_data, target_obj = get_active_target_data(context)
         if not cam_data or not target_data: return {'CANCELLED'}
         
@@ -3880,10 +4033,17 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
             self._auto_key_tweak_result(context, cam_data, target_obj)
             cam_data.is_tweak_mode = False
             schedule_error_update()
-            self._clean(context)
+            stop_tweak()
             return {'FINISHED'}
             
         if cam_data.solve_mode == 'PARENT' and not context.scene.camera.parent: return {'CANCELLED'}
+        if context.window is None or context.area is None or context.area.type != 'VIEW_3D':
+            return {'CANCELLED'}
+
+        stop_tweak()
+        self._scene, self._camera = context.scene, context.scene.camera
+        self._wm = context.window_manager
+        self._window, self._area = context.window, context.area
         
         region, rv3d, _, _ = get_3d_region_context(context, cross_window=False)
         
@@ -3902,6 +4062,7 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
         self.drag_uv_offset = Vector((0.0, 0.0))
         
         self._timer = context.window_manager.event_timer_add(0.02, window=context.window)
+        _active_tweak = self
         
         update_reproj_errors(context, cam_data, target_data, force_update=True)
         context.window_manager.modal_handler_add(self)
@@ -3909,10 +4070,24 @@ class PINSOLVER_OT_tweak(PinSolverBaseOperator):
         return {'RUNNING_MODAL'}
 
     def _clean(self, context):
+        global _active_tweak
         if hasattr(self, '_timer') and self._timer:
-            context.window_manager.event_timer_remove(self._timer)
+            try:
+                self._wm.event_timer_remove(self._timer)
+            except (ReferenceError, RuntimeError):
+                pass
             self._timer = None
-        clear_pick_radius_overlay()
+        if _active_tweak is self:
+            try:
+                self._camera.pinsolver_data.is_tweak_mode = False
+            except ReferenceError:
+                pass
+            _active_tweak = None
+            magnifier.clear('TWEAK')
+            redraw_all_3d_views(context)
+
+    def cancel(self, context):
+        self._clean(context)
         
 # ==========================================
 # 3.5. Matchmove Engine Operators
@@ -4457,8 +4632,8 @@ class PINSOLVER_OT_bake_animation(Operator):
                             new_lens = frame_lens * float(camintr_new[0, 0]) / max(1e-8, z_intr[0, 0])
                             new_cx = float(camintr_new[0, 2])
                             new_cy = float(camintr_new[1, 2])
-                            new_sx = (zoom_width / 2.0 - new_cx) / max(zoom_width, zoom_height)
-                            new_sy = (new_cy - zoom_height / 2.0) / max(zoom_width, zoom_height)
+                            new_sx, new_sy = shift_from_principal(
+                                cam_ref, new_cx, new_cy, zoom_width, zoom_height, trk_cam.pixel_aspect)
                             
                             if cam_data.calib_focal_length:
                                 apply_lens_to_scene_and_clip(context.scene.camera, clip, new_lens)
@@ -5717,6 +5892,7 @@ class PINSOLVER_OT_icp_pick_pin_point(Operator):
             clear_icp_pick_state(icp_data)
 
     def modal(self, context, event):
+        magnifier.update(context, event, 'ICP')
         if event.type in {'RIGHTMOUSE', 'ESC'}:
             self._clear_pick_state(context)
             redraw_all_3d_views(context)
@@ -6388,7 +6564,8 @@ def draw_line(x1, y1, x2, y2, color, line_width=1.0):
     try: gpu.state.line_width_set(1.0)
     except: pass
 
-def draw_callback_icp_overlay():
+@reconstruction.defer_camera_format_in_draw
+def draw_callback_icp_overlay(lens_points=None, restore=False):
     if depth_pick._rendering:
         return
     context = bpy.context
@@ -6397,6 +6574,7 @@ def draw_callback_icp_overlay():
     if not icp_data or not icp_data.show_preview_overlay: return
     has_alignment_pins = any(p.has_source or p.has_target for p in icp_data.alignment_pins)
     if not has_alignment_pins: return
+    if not restore and magnifier.defer_pin_overlays(context): return
     
     shader = gpu.shader.from_builtin('UNIFORM_COLOR')
     gpu.state.blend_set('ALPHA')
@@ -6413,6 +6591,11 @@ def draw_callback_icp_overlay():
         except Exception: pass
         batch = batch_for_shader(shader, 'POINTS', {"pos": points})
         shader.bind(); shader.uniform_float("color", color); batch.draw(shader)
+        if lens_points is not None:
+            for point in points:
+                pixel = location_3d_to_region_2d(context.region, context.region_data, Vector(point))
+                if pixel is not None:
+                    lens_points.append((pixel.x, pixel.y, size/2., color, 'SQUARE'))
 
     def draw_line_batch(points, color, width):
         if not points:
@@ -6471,13 +6654,15 @@ def draw_callback_icp_overlay():
     try: gpu.state.line_width_set(1.0)
     except Exception: pass
 
-def draw_callback_overlay():
+@reconstruction.defer_camera_format_in_draw
+def draw_callback_overlay(lens_points=None, restore=False):
     if depth_pick._rendering:
         return
     context = bpy.context
     if not getattr(context, "space_data", None) or context.space_data.type != 'VIEW_3D': return
     cam_data, target_data, target_obj = get_active_target_data(context)
     if not cam_data or not target_data or not cam_data.show_overlays: return
+    if cam_data.ui_mode == 'RECONSTRUCTION': return
         
     region = context.region
     rv3d = context.region_data
@@ -6510,15 +6695,16 @@ def draw_callback_overlay():
         x = (region.width - blf.dimensions(0, txt)[0]) / 2
         _draw_txt(txt, x, y, sz, c)
 
-    if cam_data.is_edit_mode:
+    if cam_data.is_edit_mode and not restore:
         tc = (0.2, 0.8, 1.0, settings.overlay_opacity)
-        _draw_txt_centered(UIStrings.OVERLAY_EDIT_TITLE, 60, 20, tc)
+        _draw_txt_centered(UIStrings.OVERLAY_EDIT_TITLE, 80, 20, tc)
         
         sub_str = UIStrings.OVERLAY_EDIT_SUB_LAYOUT if cam_data.ui_mode == 'LAYOUT' else UIStrings.OVERLAY_EDIT_SUB_MM
         sc = (1.0, 1.0, 1.0, 0.9 * settings.overlay_opacity)
-        _draw_txt_centered(sub_str, 35, 14, sc)
+        _draw_txt_centered(sub_str, 55, 14, sc)
+        _draw_txt_centered(UIStrings.OVERLAY_FINE_DRAG, 35, 14, sc)
         
-    elif cam_data.is_tweak_mode: 
+    elif cam_data.is_tweak_mode and not restore:
         active_pins = sum(1 for p in pins if p.use_tweak)
         if active_pins == 0: title, tc = UIStrings.OVERLAY_TWEAK_ADD, (1.0, 0.6, 0.0, settings.overlay_opacity)
         elif active_pins == 1: title, tc = UIStrings.OVERLAY_TWEAK_PAN, (0.4, 0.8, 1.0, settings.overlay_opacity)
@@ -6527,15 +6713,18 @@ def draw_callback_overlay():
             
         m_txt = target_obj.name if target_obj else "Camera"
         sub = UIStrings.OVERLAY_TWEAK_SUB.format(target=m_txt)
-        _draw_txt_centered(title, 60, 20, tc)
+        _draw_txt_centered(title, 80, 20, tc)
         
         sc = (1.0, 1.0, 1.0, 0.9 * settings.overlay_opacity)
-        _draw_txt_centered(sub, 35, 14, sc)
+        _draw_txt_centered(sub, 55, 14, sc)
+        _draw_txt_centered(UIStrings.OVERLAY_FINE_DRAG, 35, 14, sc)
         
-    if target_data.last_error and not cam_data.is_tweak_mode:
+    if target_data.last_error and not cam_data.is_tweak_mode and not restore:
         ec = (1.0, 0.2, 0.2, settings.overlay_opacity)
         _draw_txt_centered(target_data.last_error, 15, 14, ec)
 
+    if not restore and magnifier.defer_pin_overlays(context):
+        return
     blf.size(0, settings.text_size)
 
     draw_name = settings.show_name_tweak if cam_data.is_tweak_mode else settings.show_name_solve
@@ -6605,11 +6794,15 @@ def draw_callback_overlay():
                     draw_circle_outline(c2d_2dpin_display.x, c2d_2dpin_display.y, radius, (*color[:3], 0.35))
                 if not cam_data.is_tweak_mode or cam_data.is_edit_mode:
                     draw_shape(c2d_2dpin_display.x, c2d_2dpin_display.y, current_radius, color, 'CIRCLE')
+                    if lens_points is not None:
+                        lens_points.append((c2d_2dpin_display.x, c2d_2dpin_display.y, current_radius, tuple(color), 'CIRCLE'))
                     if draw_name:
                         _draw_txt(f"2D: {pin.name}", c2d_2dpin_display.x + 10, c2d_2dpin_display.y + 10, settings.text_size, text_color)
 
         if c2d_3dpin:
             draw_shape(c2d_3dpin.x, c2d_3dpin.y, current_radius, color, 'SQUARE')
+            if lens_points is not None:
+                lens_points.append((c2d_3dpin.x, c2d_3dpin.y, current_radius, tuple(color), 'SQUARE'))
             if draw_name:
                 text_3d = f"3D: {pin.name}"
                 if settings.show_weight_3d and not pin.is_track_linked:
@@ -6713,6 +6906,41 @@ class PINSOLVER_UL_mm_pins(UIList):
         icon_str = 'HIDE_OFF' if item.use_initial else 'HIDE_ON'
         r_right.prop(item, "use_initial", text="", icon=icon_str, emboss=False)
 
+def draw_pinsolver_settings(context, layout, cam_data):
+    layout.row(align=True).prop(cam_data, "show_settings", text="PinSolver Settings", icon='TRIA_DOWN' if cam_data.show_settings else 'TRIA_RIGHT', emboss=False)
+    if cam_data.show_settings:
+        settings = context.scene.pinsolver_settings
+        col = layout.column(align=True)
+        if cam_data.ui_mode == 'MATCHMOVE':
+            col.prop(settings, "sync_track_selection")
+        col.prop(settings, "lock_camera_z")
+        col.separator()
+        col.prop(settings, "show_name_solve")
+        col.prop(settings, "show_name_tweak")
+        col.prop(settings, "show_error_3d")
+        col.prop(settings, "show_weight_3d")
+        col.separator()
+        col.prop(settings, "text_use_custom_color")
+        if settings.text_use_custom_color:
+            col.prop(settings, "text_color")
+        col.prop(settings, "text_use_outline")
+        if settings.text_use_outline:
+            col.prop(settings, "text_outline_color")
+        col.separator()
+        col.prop(settings, "pin_radius")
+        col.prop(settings, "text_size")
+        col.prop(settings, "line_width")
+        col.prop(settings, "line_opacity")
+        col.prop(settings, "overlay_opacity")
+        col.separator()
+        col.prop(settings, "add_pin_offset")
+        col.separator()
+        magnifier.draw_options(col, settings)
+        draw_point_pick_options(col, settings)
+        if cam_data.ui_mode == 'MATCHMOVE':
+            col.prop(settings, "track_pick_radius")
+            col.prop(settings, "show_track_pick_radius")
+
 class PINSOLVER_PT_panel(Panel):
     bl_space_type = 'VIEW_3D'; bl_region_type = 'UI'; bl_category = 'PinSolver'; bl_label = "PinSolver"
 
@@ -6730,13 +6958,38 @@ class PINSOLVER_PT_panel(Panel):
             return
 
         camera = context.scene.camera
-        layout.row().prop(context.scene, "camera", text="", icon='OUTLINER_OB_CAMERA')
-        if not camera or camera.type != 'CAMERA': layout.label(text="Please set an active Camera", icon='INFO'); return
+        camera_row = layout.row()
+        camera_row.enabled = reconstruction._placement_editor is None
+        camera_row.prop(context.scene, "camera", text="", icon='OUTLINER_OB_CAMERA')
+        if not camera or camera.type != 'CAMERA':
+            settings = context.scene.pinsolver_settings
+            layout.row().prop(settings, 'empty_camera_mode', expand=True)
+            layout.separator()
+            if settings.empty_camera_mode == 'RECONSTRUCTION':
+                reconstruction.draw_panel(context, layout)
+            else:
+                layout.label(text="Select a scene camera", icon='INFO')
+            return
 
         cam_data, target_data, target_obj = get_active_target_data(context)
         
-        layout.row().prop(cam_data, "ui_mode", expand=True)
+        modes = layout.row()
+        modes.enabled = not (cam_data.is_tweak_mode or cam_data.is_edit_mode)
+        if cam_data.ui_mode == 'RECONSTRUCTION':
+            modes.enabled = reconstruction._editor is None and reconstruction._placement_editor is None
+        modes.prop(cam_data, "ui_mode", expand=True)
         layout.separator()
+        if cam_data.ui_mode == 'RECONSTRUCTION':
+            split = layout.split(factor=0.45)
+            row = split.row(align=True)
+            row.operator("view3d.pinsolver_toggle_show_pins", text="Show Pins", icon='RESTRICT_VIEW_OFF' if cam_data.show_overlays else 'RESTRICT_VIEW_ON', depress=cam_data.show_overlays)
+            row.prop(cam_data, "use_distortion_overlay", text="", icon='OUTLINER_OB_CAMERA')
+            data = context.scene.pinsolver_reconstruction
+            split.label(text=f"RMS Err: {data.rms:.1f} px" if reconstruction.result_ready(data) else "RMS Err: ---")
+            reconstruction.draw_panel(context, layout)
+            layout.separator()
+            draw_pinsolver_settings(context, layout, cam_data)
+            return
         
         split = layout.split(factor=0.45)
         r1 = split.row(align=True)
@@ -7133,37 +7386,7 @@ class PINSOLVER_PT_panel(Panel):
                     if has_clip: sp.prop(tc, "k3", text="Distortion K3")
                     else: sp.prop(cam_data, "dummy_k", text="Distortion K3")
 
-        layout.row(align=True).prop(cam_data, "show_settings", text="PinSolver Settings", icon='TRIA_DOWN' if cam_data.show_settings else 'TRIA_RIGHT', emboss=False)
-        if cam_data.show_settings:
-            settings = context.scene.pinsolver_settings
-            col = layout.column(align=True)
-            if cam_data.ui_mode == 'MATCHMOVE':
-                col.prop(settings, "sync_track_selection")
-            col.prop(settings, "lock_camera_z")
-            col.separator()
-            col.prop(settings, "show_name_solve")
-            col.prop(settings, "show_name_tweak")
-            col.prop(settings, "show_error_3d")
-            col.prop(settings, "show_weight_3d")
-            col.separator()
-            col.prop(settings, "text_use_custom_color")
-            if settings.text_use_custom_color:
-                col.prop(settings, "text_color")
-            col.prop(settings, "text_use_outline")
-            if settings.text_use_outline:
-                col.prop(settings, "text_outline_color")
-            col.separator()
-            col.prop(settings, "pin_radius")
-            col.prop(settings, "text_size")
-            col.prop(settings, "line_width")
-            col.prop(settings, "line_opacity")
-            col.prop(settings, "overlay_opacity")
-            col.separator()
-            col.prop(settings, "add_pin_offset")
-            draw_point_pick_options(col, settings)
-            if cam_data.ui_mode == 'MATCHMOVE':
-                col.prop(settings, "track_pick_radius")
-                col.prop(settings, "show_track_pick_radius")
+        draw_pinsolver_settings(context, layout, cam_data)
 
 class PINSOLVER_PT_icp_panel(Panel):
     bl_space_type = 'VIEW_3D'
@@ -7294,6 +7517,7 @@ class PINSOLVER_PT_icp_panel(Panel):
             adv.prop(icp_data, "icp_active_pin_radius")
             adv.prop(icp_data, "icp_line_width")
             adv.prop(icp_data, "icp_line_opacity")
+            magnifier.draw_options(adv, context.scene.pinsolver_settings)
         
         if icp_data.result_status != 'NONE':
             layout.separator()
@@ -7332,11 +7556,33 @@ class PinSolverAddon:
         bpy.types.Object.pinsolver_data = bpy.props.PointerProperty(type=PinSolverData)
         bpy.types.Scene.pinsolver_settings = bpy.props.PointerProperty(type=PinSolverSettings)
         bpy.types.Scene.pinsolver_icp = bpy.props.PointerProperty(type=PinSolverICPSettings)
+        for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.load_post,
+                bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+            handlers.append(sync_workflow_modes)
+        bpy.app.handlers.load_pre.append(stop_tweak)
+        for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
+            handlers.append(reconcile_tweak_state)
+        sync_workflow_modes()
+        reconcile_tweak_state()
+        reconstruction.register()
         track_selection.register()
+        magnifier.register()
 
     @classmethod
     def unregister(cls):
+        stop_tweak()
+        for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.load_post,
+                bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+            if sync_workflow_modes in handlers:
+                handlers.remove(sync_workflow_modes)
+        if stop_tweak in bpy.app.handlers.load_pre:
+            bpy.app.handlers.load_pre.remove(stop_tweak)
+        for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post, bpy.app.handlers.load_post):
+            if reconcile_tweak_state in handlers:
+                handlers.remove(reconcile_tweak_state)
+        magnifier.unregister()
         track_selection.unregister()
+        reconstruction.unregister()
         for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.load_pre,
                 bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
             if depth_pick.invalidate in handlers:

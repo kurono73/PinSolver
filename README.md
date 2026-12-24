@@ -11,6 +11,7 @@ Reconstruct mode provides initial camera alignment and sparse 3D points from sha
 * **Camera projection. Texture projection.**
 * **Aligning architectural renderings**
 * **Aligning models with reference photos**
+* **Aligning witness cameras to a matchmoved camera with Reconstruct mode.**
 * **Lens Parameter Estimation:**
   Even if the camera metadata is unknown, PinSolver automatically estimates the focal length, optical center, and lens distortion based on the spatial relationship between the pins and the 3D model. Matchmove mode also supports variable zoom. *(Note: Variable animated distortion is not supported due to Blender's internal constraints.)*
 
@@ -120,15 +121,16 @@ Enable **Custom Range** to limit baking to **In / Out** and preserve existing ke
 ### Reconstruct Mode (Multiple Views)
 1. Set **Workflow Mode** to `Reconstruct`.
 2. Register cameras in **Views**, create them with `+`, or use **Add Cameras from Images / Clips**. Each camera uses its first enabled valid background.
-3. Set each View's **Reference Frame** and focal length, then place matching features with **Edit 2D Pins** or the list's eyedropper. Start with at least 8 well-spread common pins; additional cameras need at least 6 consistent connections.
+3. Set each View's **Reference Frame** and source-image focal length (**Image Focal (mm)**), then place matching features with **Edit 2D Pins** or the list's eyedropper. Start with at least 8 well-spread common pins; additional cameras need at least 6 consistent connections.
 4. Enable **F / C / D** for unknown focal length, optical center or distortion. Matching positive **Lens Group** numbers share calibration; 0 means no explicit group. With **Apply Camera Settings** ON, ungrouped Views using the same Clip also share calibration.
 5. Click **Solve Reconstruction** to align the cameras, then adjust **Placement** as needed. **Ground Alignment** levels a three-Pin plane with minimal rotation while keeping the current camera XY; **Height from Cursor** uses the cursor's Z coordinate.
-6. Use **Create / Update 3D Points** for point objects, or **Send to Layout** to transfer only the selected camera's pins for refinement.
+6. Use **Create / Update 3D Points** for point objects, or **Send to Layout** to transfer only the selected camera's pins for refinement. Layout transfer requires the render aspect and pixel aspect to match the source image.
 
 > **Calibration Tips (Reconstruct):**
-> * Use static features with sufficient parallax and depth variation. Reconstruction has relative scale; **Scale Reference** pairs a reconstructed Pin with a scene point entered manually, picked, or acquired by Raycast.
-> * Lens estimation requires at least three Views. Distortion requires a Polynomial Movie Clip background. **Apply Camera Settings** synchronizes results to compatible background Clips.
-> * Use **Parent** for tracked or animated child cameras; the alignment target must be static and unconstrained.
+> * To use movies or image sequences on existing cameras, assign them manually as camera backgrounds and choose each View's **Reference Frame**. Image import creates individual Views, not a sequence.
+> * Use static features with sufficient parallax and depth variation. Reconstruction has relative scale; **Scale Reference** uses a **World Reference** camera, a reconstructed Pin and its matching scene point (entered, picked or raycast).
+> * Lens estimation requires three or more Views; **C / D** need 8+ pins per estimated View. Distortion requires a Polynomial Movie Clip background. **Apply Camera Settings** synchronizes results to compatible background Clips.
+> * Use **Parent** for tracked or animated child cameras; the alignment target must be static and unconstrained. Lock **World Reference** to keep an aligned camera's reference-frame pose fixed.
 > * Imports use **Load as Movie Clip** by default; OFF uses Image backgrounds. Movies start at the scene Start frame. **Use as Movie Clip** converts a saved, unpacked still-image background without changing its placement.
 
 ### Pin Editing
